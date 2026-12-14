@@ -219,15 +219,12 @@ function sleep(ms: number): Promise<void> {
 // and turn remaining single newlines into <br>. Empty input becomes an empty
 // paragraph, which Plane renders as a blank description.
 function toDescriptionHtml(text: string): string {
-  const escape = (s: string): string =>
-    s
-      .replace(/&/g, "&amp;")
-      .replace(/</g, "&lt;")
-      .replace(/>/g, "&gt;");
+  const escapeHtml = (s: string): string =>
+    s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
   const paragraphs = text
     .replace(/\r\n/g, "\n")
     .split(/\n{2,}/)
-    .map((block) => escape(block).replace(/\n/g, "<br>"))
+    .map((block) => escapeHtml(block).replace(/\n/g, "<br>"))
     .filter((block) => block.length > 0);
   if (paragraphs.length === 0) return "<p></p>";
   return paragraphs.map((p) => `<p>${p}</p>`).join("");

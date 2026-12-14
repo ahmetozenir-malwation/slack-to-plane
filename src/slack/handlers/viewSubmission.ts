@@ -5,6 +5,14 @@ import { MESSAGES } from "../messages.js";
 import { postToResponseUrl } from "../responseUrl.js";
 import { slackUsername } from "./slackUser.js";
 
+type SelectedOption = { value: string; text?: { text?: string } };
+
+// Slack includes the option's display text in view_submission state, so the
+// success message can show names without extra Plane lookups.
+const optionText = (o: SelectedOption | undefined): string | undefined => o?.text?.text;
+const optionTexts = (opts: SelectedOption[] | undefined): string[] =>
+  (opts ?? []).map(optionText).filter((t): t is string => t !== undefined);
+
 function buildIssueUrl(
   webBase: string,
   workspaceSlug: string,
@@ -120,38 +128,49 @@ export function registerViewSubmissions(app: App, deps: Deps): void {
       return;
     }
     const values = body.view.state.values;
-    const projectId = values[BLOCK_IDS.project]?.[ACTION_IDS.projectSelect]?.selected_option
-      ?.value as string | undefined;
+    const projectOption = values[BLOCK_IDS.project]?.[ACTION_IDS.projectSelect]?.selected_option as
+      | SelectedOption
+      | undefined;
+    const projectId = projectOption?.value;
     const title = values[BLOCK_IDS.title]?.value?.value as string | undefined;
     // Slack sends `value: null` (not undefined) for an empty optional text input,
     // so normalize to undefined to keep it out of the Plane payload.
     const description =
       (values[BLOCK_IDS.description]?.value?.value as string | null | undefined) ?? undefined;
-    const stateId = values[BLOCK_IDS.state]?.value?.selected_option?.value as string | undefined;
-    const priority = values[BLOCK_IDS.priority]?.value?.selected_option?.value as
+    const stateOption = values[BLOCK_IDS.state]?.value?.selected_option as
+      | SelectedOption
+      | undefined;
+    const stateId = stateOption?.value;
+    const priorityOption = values[BLOCK_IDS.priority]?.value?.selected_option as
+      | SelectedOption
+      | undefined;
+    const priority = priorityOption?.value as
       | "none"
       | "urgent"
       | "high"
       | "medium"
       | "low"
       | undefined;
-    const assigneeIds =
-      (
-        values[BLOCK_IDS.assignees]?.value?.selected_options as Array<{ value: string }> | undefined
-      )?.map((o) => o.value) ?? [];
-    const labelIds =
-      (
-        values[BLOCK_IDS.labels]?.value?.selected_options as Array<{ value: string }> | undefined
-      )?.map((o) => o.value) ?? [];
+    const assigneeOptions = values[BLOCK_IDS.assignees]?.value?.selected_options as
+      | SelectedOption[]
+      | undefined;
+    const assigneeIds = assigneeOptions?.map((o) => o.value) ?? [];
+    const labelOptions = values[BLOCK_IDS.labels]?.value?.selected_options as
+      | SelectedOption[]
+      | undefined;
+    const labelIds = labelOptions?.map((o) => o.value) ?? [];
     const startDate =
       (values[BLOCK_IDS.startDate]?.value?.selected_date as string | null | undefined) ?? undefined;
     const targetDate =
       (values[BLOCK_IDS.dueDate]?.value?.selected_date as string | null | undefined) ?? undefined;
-    const cycleId = values[BLOCK_IDS.cycle]?.value?.selected_option?.value as string | undefined;
-    const moduleIds =
-      (
-        values[BLOCK_IDS.modules]?.value?.selected_options as Array<{ value: string }> | undefined
-      )?.map((o) => o.value) ?? [];
+    const cycleOption = values[BLOCK_IDS.cycle]?.value?.selected_option as
+      | SelectedOption
+      | undefined;
+    const cycleId = cycleOption?.value;
+    const moduleOptions = values[BLOCK_IDS.modules]?.value?.selected_options as
+      | SelectedOption[]
+      | undefined;
+    const moduleIds = moduleOptions?.map((o) => o.value) ?? [];
 
     if (!projectId) {
       await ack({
@@ -214,26 +233,30 @@ export function registerViewSubmissions(app: App, deps: Deps): void {
 
       // Cycle/module attaches are separate Plane endpoints and best-effort: a
       // failure is logged + audited but never blocks the success message, since
-      // the issue itself already exists.
-      const attachTasks: Promise<unknown>[] = [];
-      if (cycleId) {
-        attachTasks.push(
-          deps.plane.addIssueToCycle(planeToken, projectId, cycleId, issue.id).catch((e) => {
-            deps.logger.warn({ err: e, issueId: issue.id, cycleId }, "cycle attach failed");
-            deps.audit.write({
-              slackUserId: userId,
-              slackUsername: username,
-              action: "issue_cycle_attach_failed",
-              planeProjectId: projectId,
-              planeIssueId: issue.id,
-              errorCode: (e as { code?: string }).code,
-            });
-          }),
-        );
-      }
-      for (const moduleId of moduleIds) {
-        attachTasks.push(
-          deps.plane.addIssueToModule(planeToken, projectId, moduleId, issue.id).catch((e) => {
+      // the issue itself already exists. Each task resolves to whether the attach
+      // succeeded, so the message only names a cycle/module the issue is in.
+      const cycleTask: Promise<boolean> = cycleId
+        ? deps.plane
+            .addIssueToCycle(planeToken, projectId, cycleId, issue.id)
+            .then(() => true)
+            .catch((e) => {
+              deps.logger.warn({ err: e, issueId: issue.id, cycleId }, "cycle attach failed");
+              deps.audit.write({
+                slackUserId: userId,
+                slackUsername: username,
+                action: "issue_cycle_attach_failed",
+                planeProjectId: projectId,
+                planeIssueId: issue.id,
+                errorCode: (e as { code?: string }).code,
+              });
+              return false;
+            })
+        : Promise.resolve(false);
+      const moduleTasks: Promise<boolean>[] = moduleIds.map((moduleId) =>
+        deps.plane
+          .addIssueToModule(planeToken, projectId, moduleId, issue.id)
+          .then(() => true)
+          .catch((e) => {
             deps.logger.warn({ err: e, issueId: issue.id, moduleId }, "module attach failed");
             deps.audit.write({
               slackUserId: userId,
@@ -243,10 +266,14 @@ export function registerViewSubmissions(app: App, deps: Deps): void {
               planeIssueId: issue.id,
               errorCode: (e as { code?: string }).code,
             });
+            return false;
           }),
-        );
-      }
-      await Promise.allSettled(attachTasks);
+      );
+      // allSettled (not all): a throw inside a failure handler (e.g. audit write)
+      // must never turn an already-created issue into an error message.
+      const [cycleOk, ...moduleOks] = (await Promise.allSettled([cycleTask, ...moduleTasks])).map(
+        (r) => r.status === "fulfilled" && r.value,
+      );
 
       const url = buildIssueUrl(
         deps.config.plane.webBase,
@@ -254,7 +281,19 @@ export function registerViewSubmissions(app: App, deps: Deps): void {
         projectId,
         issue.id,
       );
-      const text = MESSAGES.issueSuccess(issue.sequence_id, issue.name, url);
+      const text = MESSAGES.issueSuccess(issue.sequence_id, issue.name, url, {
+        project: optionText(projectOption),
+        state: optionText(stateOption),
+        priority,
+        priorityLabel: optionText(priorityOption),
+        assignees: optionTexts(assigneeOptions),
+        labels: optionTexts(labelOptions),
+        startDate,
+        targetDate,
+        cycle: cycleOk ? optionText(cycleOption) : undefined,
+        modules: optionTexts(moduleOptions?.filter((_, i) => moduleOks[i])),
+        description,
+      });
 
       // Post publicly into the channel/DM where /plane was run. Fall back to an
       // ephemeral DM to the creator if the response_url is missing or fails, so

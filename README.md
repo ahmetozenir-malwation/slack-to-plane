@@ -15,11 +15,12 @@ Slack `/plane` slash command → self-hosted Plane API bridge. Lets Slack users 
 ### Issue modal fields
 
 `/plane` opens a modal with: Project, Title, Description, State, Priority, Start
-date, Due date, Cycle, Modules, Estimate, Assignees, Labels. Cycle, Modules and
-Estimate appear only after a project is selected, and are hidden when the project
-has none configured. On success the task's title + link is posted **into the
-channel or DM where `/plane` was run** (visible to everyone there), not just to
-the creator.
+date, Due date, Cycle, Modules, Assignees, Labels. Cycle and Modules appear only
+after a project is selected, and are hidden when the project has none configured.
+On success the task's title + link, plus every field that was filled in (project, state, priority, assignees, labels, dates, cycle,
+modules, description), is posted **into the channel or DM where `/plane` was
+run** (visible to everyone there), not just to the creator. Empty fields are
+left out, and a cycle/module is only listed if attaching it succeeded.
 
 ## Local development
 
@@ -77,7 +78,7 @@ npm run typecheck      # tsc --noEmit
 4. Add a **public hostname**:
    - Subdomain: `slack-plane`
    - Domain: `example.com`
-   - Service: `HTTP` → `slack-plane-bridge:3000`
+   - Service: `HTTP` → `slack-plane-bridge:9292`
 
 ### 3. Secrets
 
