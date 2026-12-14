@@ -372,7 +372,10 @@ describe("Issue create view_submission", () => {
     pinClientToAppClient(app, "T1");
     const body = buildSubmissionBody();
     body.view.state.values.cycle_block = {
-      value: { type: "static_select", selected_option: { value: "c1" } },
+      value: {
+        type: "static_select",
+        selected_option: { value: "c1", text: { type: "plain_text", text: "Sprint 42" } },
+      },
     } as never;
 
     await app.processEvent({
@@ -386,10 +389,128 @@ describe("Issue create view_submission", () => {
     expect(fetchMock.mock.calls.some(([u]) => String(u).includes("/cycles/c1/cycle-issues/"))).toBe(
       true,
     );
-    expect(fetchMock.mock.calls.some(([u]) => String(u).includes("hooks.slack.com"))).toBe(true);
+    const slackCall = fetchMock.mock.calls.find(([u]) => String(u).includes("hooks.slack.com"));
+    expect(slackCall).toBeDefined();
+    // The failed cycle attach must not be advertised in the success message.
+    const payload = JSON.parse((slackCall?.[1] as RequestInit).body as string);
+    expect(payload.text).not.toContain("Sprint 42");
+    expect(payload.text).not.toContain("*Cycle:*");
     const actions = deps.audit.recentForUser("U1", 5).map((r) => r.action);
     expect(actions).toContain("issue_cycle_attach_failed");
     expect(actions).toContain("issue_create");
+  });
+
+  it("lists only the modules whose attach succeeded", async () => {
+    const deps = makeDeps(db);
+    deps.users.setPlaneToken({ slackUserId: "U1", slackTeamId: "T1", planeToken: "p" });
+    const fetchMock = vi.fn().mockImplementation(async (url: string) => {
+      if (url.includes("hooks.slack.com")) return new Response("ok", { status: 200 });
+      if (url.includes("/modules/m2/module-issues/")) return new Response("", { status: 500 });
+      if (url.includes("/module-issues/"))
+        return new Response("{}", { status: 201, headers: { "content-type": "application/json" } });
+      return new Response(JSON.stringify({ id: "i1", sequence_id: 9, name: "T", project: "p1" }), {
+        status: 201,
+        headers: { "content-type": "application/json" },
+      });
+    });
+    globalThis.fetch = fetchMock;
+    const { app } = buildApp(deps);
+    pinClientToAppClient(app, "T1");
+    const body = buildSubmissionBody();
+    (body.view.state.values as Record<string, unknown>).modules_block = {
+      value: {
+        type: "multi_static_select",
+        selected_options: [
+          { value: "m1", text: { type: "plain_text", text: "Auth" } },
+          { value: "m2", text: { type: "plain_text", text: "Billing" } },
+        ],
+      },
+    };
+
+    await app.processEvent({
+      body,
+      ack: vi.fn(),
+      retryNum: undefined,
+      retryReason: undefined,
+      customProperties: {},
+    } as never);
+
+    const slackCall = fetchMock.mock.calls.find(([u]) => String(u).includes("hooks.slack.com"));
+    const payload = JSON.parse((slackCall?.[1] as RequestInit).body as string);
+    expect(payload.text).toContain("*Modules:* Auth");
+    expect(payload.text).not.toContain("Billing");
+    expect(deps.audit.recentForUser("U1", 5).map((r) => r.action)).toContain(
+      "issue_module_attach_failed",
+    );
+  });
+
+  it("lists every filled field (with display names) in the success message", async () => {
+    const deps = makeDeps(db);
+    deps.users.setPlaneToken({ slackUserId: "U1", slackTeamId: "T1", planeToken: "p" });
+    const fetchMock = vi.fn().mockImplementation(async (url: string) => {
+      if (url.includes("hooks.slack.com")) return new Response("ok", { status: 200 });
+      if (url.includes("/cycle-issues/") || url.includes("/module-issues/"))
+        return new Response("{}", {
+          status: 201,
+          headers: { "content-type": "application/json" },
+        });
+      return new Response(
+        JSON.stringify({ id: "i1", sequence_id: 42, name: "Title here", project: "p1" }),
+        { status: 201, headers: { "content-type": "application/json" } },
+      );
+    });
+    globalThis.fetch = fetchMock;
+    const { app } = buildApp(deps);
+    pinClientToAppClient(app, "T1");
+    const opt = (value: string, text: string) => ({
+      value,
+      text: { type: "plain_text", text },
+    });
+    const body = buildSubmissionBody();
+    const v = body.view.state.values as Record<string, unknown>;
+    v.project_block = {
+      project_select: { type: "static_select", selected_option: opt("p1", "TZ — Threat Zone") },
+    };
+    v.state_block = { value: { type: "static_select", selected_option: opt("s1", "Todo") } };
+    v.priority_block = {
+      value: { type: "static_select", selected_option: opt("high", "High") },
+    };
+    v.assignees_block = {
+      value: { type: "multi_static_select", selected_options: [opt("u1", "Ahmet")] },
+    };
+    v.labels_block = {
+      value: {
+        type: "multi_static_select",
+        selected_options: [opt("l1", "bug"), opt("l2", "backend")],
+      },
+    };
+    v.start_date_block = { value: { type: "datepicker", selected_date: "2026-12-14" } };
+    v.due_date_block = { value: { type: "datepicker", selected_date: "2026-12-20" } };
+    v.cycle_block = { value: { type: "static_select", selected_option: opt("c1", "Sprint 42") } };
+    v.modules_block = {
+      value: { type: "multi_static_select", selected_options: [opt("m1", "Auth")] },
+    };
+
+    await app.processEvent({
+      body,
+      ack: vi.fn(),
+      retryNum: undefined,
+      retryReason: undefined,
+      customProperties: {},
+    } as never);
+
+    const slackCall = fetchMock.mock.calls.find(([u]) => String(u).includes("hooks.slack.com"));
+    const payload = JSON.parse((slackCall?.[1] as RequestInit).body as string);
+    expect(payload.text).toContain("#42");
+    expect(payload.text).toContain("*Project:* TZ — Threat Zone");
+    expect(payload.text).toContain("*State:* Todo");
+    expect(payload.text).toContain("*Priority:* High");
+    expect(payload.text).toContain("*Assignees:* Ahmet");
+    expect(payload.text).toContain("*Labels:* bug, backend");
+    expect(payload.text).toContain("*Start:* 2026-12-14  ·  *Due:* 2026-12-20");
+    expect(payload.text).toContain("*Cycle:* Sprint 42");
+    expect(payload.text).toContain("*Modules:* Auth");
+    expect(payload.text).toContain("*Description:*\n> desc");
   });
 });
 
